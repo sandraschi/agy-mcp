@@ -7,8 +7,10 @@ import json
 import logging
 import os
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastmcp import FastMCP
 
@@ -348,6 +350,217 @@ async def agy_version(ctx: Any = None) -> dict:
     return {"version": "unknown", "path": "not found in PATH"}
 
 
+# ── Language Server RPC (Conversations & MCP Hot-Reload) ──────────────────────
+
+
+def _ls_rpc_sync(
+    service: str,
+    method: str,
+    payload: dict[str, Any],
+    *,
+    csrf_header: str = "x-antigravity-csrf-token",
+    connect_protocol: bool = True,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    address = os.getenv("ANTIGRAVITY_LS_ADDRESS", "").strip()
+    token = os.getenv("ANTIGRAVITY_CSRF_TOKEN", "").strip()
+    if not address or not token:
+        return {
+            "success": False,
+            "error": (
+                "ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN must be set in the server "
+                "environment (inherited automatically when agy-mcp is launched by Antigravity)."
+            ),
+        }
+
+    url = f"http://{address}/{service}/{method}"
+    headers = {
+        "Content-Type": "application/json",
+        csrf_header: token,
+    }
+    if connect_protocol:
+        headers["Connect-Protocol-Version"] = "1"
+
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8").strip()
+            data = json.loads(raw) if raw else {}
+            return {"success": True, "data": data}
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace").strip()
+        return {"success": False, "status": e.code, "error": detail or str(e)}
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
+        return {"success": False, "error": str(e)}
+
+
+def _resolve_id(value: str | None, env_var: str) -> str | None:
+    if value == "current":
+        return os.getenv(env_var, "").strip() or None
+    return value
+
+
+@mcp.tool(annotations=_MUTATING)
+async def agy_conversations(
+    operation: Literal["list", "get", "create", "update", "delete"],
+    conversation_id: str | None = None,
+    project_id: str | None = None,
+    environment_id: str | None = None,
+    title: str | None = None,
+    tags: list[str] | None = None,
+    model: str | None = None,
+    prompt: str | None = None,
+    archived: bool | None = None,
+    pinned: bool | None = None,
+    starred: bool | None = None,
+    conversation_group_id: str | None = None,
+    parent_conversation_id: str | None = None,
+    include_archived: bool = False,
+    page_size: int = 20,
+    page_token: str | None = None,
+    confirm_delete: bool = False,
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Manage local Antigravity conversations via product.v1.ConversationService.
+
+    Requires ANTIGRAVITY_LS_ADDRESS and ANTIGRAVITY_CSRF_TOKEN in the environment
+    (automatically provided when agy-mcp is launched by Antigravity).
+
+    Operations:
+    - list: List conversations (filter by project_id, parent_conversation_id, tags, include_archived).
+    - get: Fetch metadata, annotations, and runState for conversation_id (or "current").
+    - create: Create a conversation (optional project_id="current", title, tags, model, prompt).
+    - update: Patch annotations (title, archived, pinned, starred, tags, conversation_group_id).
+    - delete: Permanently delete conversation_id (requires confirm_delete=True).
+
+    ## Examples
+    agy_conversations("list", page_size=20, include_archived=False)
+    agy_conversations("get", conversation_id="current")
+    agy_conversations("update", conversation_id="current", title="Fleet Audit", pinned=True)
+    agy_conversations("create", project_id="current", title="Triage", model="flash", prompt="Check git status")
+    """
+    cid = _resolve_id(conversation_id, "ANTIGRAVITY_CONVERSATION_ID")
+    pid = _resolve_id(project_id, "ANTIGRAVITY_PROJECT_ID")
+
+    if operation == "list":
+        payload: dict[str, Any] = {
+            "pageSize": max(1, min(page_size, 100)),
+            "includeArchived": include_archived,
+        }
+        if pid is not None:
+            payload["projectId"] = pid
+        if parent_conversation_id is not None:
+            payload["parentConversationId"] = parent_conversation_id
+        if tags:
+            payload["tags"] = tags
+        if page_token:
+            payload["pageToken"] = page_token
+        return await asyncio.to_thread(
+            _ls_rpc_sync, "product.v1.ConversationService", "ListConversations", payload
+        )
+
+    if operation == "get":
+        if not cid:
+            return {"success": False, "error": "conversation_id is required (or pass 'current')"}
+        return await asyncio.to_thread(
+            _ls_rpc_sync,
+            "product.v1.ConversationService",
+            "GetConversation",
+            {"conversationId": cid},
+        )
+
+    if operation == "create":
+        payload = {}
+        if pid is not None:
+            payload["projectId"] = pid
+        if environment_id is not None:
+            if not pid:
+                return {"success": False, "error": "project_id is required when environment_id is set"}
+            payload["environmentId"] = environment_id
+        if title is not None:
+            payload["title"] = title
+        if tags is not None:
+            payload["tags"] = tags
+        if model is not None:
+            payload["model"] = model
+        if prompt:
+            payload["prompt"] = [{"text": prompt}]
+        return await asyncio.to_thread(
+            _ls_rpc_sync, "product.v1.ConversationService", "CreateConversation", payload
+        )
+
+    if operation == "update":
+        if not cid:
+            return {"success": False, "error": "conversation_id is required (or pass 'current')"}
+        annotations: dict[str, Any] = {}
+        if title is not None:
+            annotations["title"] = title
+        if archived is not None:
+            annotations["archived"] = archived
+        if pinned is not None:
+            annotations["pinned"] = pinned
+        if starred is not None:
+            annotations["starred"] = starred
+        if tags is not None:
+            annotations["tags"] = tags
+        if conversation_group_id is not None:
+            annotations["conversationGroupId"] = conversation_group_id
+        if not annotations:
+            return {"success": False, "error": "At least one annotation field must be provided"}
+        return await asyncio.to_thread(
+            _ls_rpc_sync,
+            "product.v1.ConversationService",
+            "UpdateConversation",
+            {"conversationId": cid, "annotations": annotations},
+        )
+
+    if operation == "delete":
+        if not cid:
+            return {"success": False, "error": "conversation_id is required"}
+        if not confirm_delete:
+            return {
+                "success": False,
+                "error": (
+                    "Permanent deletion is irreversible. Pass confirm_delete=True to delete, "
+                    "or use operation='update' with archived=True to hide safely."
+                ),
+            }
+        return await asyncio.to_thread(
+            _ls_rpc_sync,
+            "product.v1.ConversationService",
+            "DeleteConversation",
+            {"conversationId": cid},
+        )
+
+    return {"success": False, "error": f"Unsupported operation: {operation}"}
+
+
+@mcp.tool(annotations=_MUTATING)
+async def agy_refresh_mcp(server_name: str, ctx: Any = None) -> dict[str, Any]:
+    """Hot-restart a single MCP server in the running Antigravity language server.
+
+    Calls exa.language_server_pb.LanguageServerService/RefreshMcpServers so you can
+    reload a rebuilt MCP server without restarting Antigravity. For plugin servers,
+    use the namespaced name '<plugin>_<server>'.
+
+    ## Examples
+    agy_refresh_mcp("devcraft")
+    agy_refresh_mcp("tasks_tasks")
+    """
+    name = server_name.strip()
+    if not name:
+        return {"success": False, "error": "server_name is required"}
+    return await asyncio.to_thread(
+        _ls_rpc_sync,
+        "exa.language_server_pb.LanguageServerService",
+        "RefreshMcpServers",
+        {"serverName": name},
+        csrf_header="x-codeium-csrf-token",
+        connect_protocol=False,
+    )
+
+
 # ── Help ──────────────────────────────────────────────────────────────────────
 
 
@@ -370,9 +583,20 @@ async def agy_help(ctx: Any = None) -> dict:
                 "description": "Install skill from GitHub repo",
             },
             {"name": "agy_version", "description": "Get AGY CLI version"},
+            {
+                "name": "agy_conversations",
+                "description": "CRUD on local Antigravity conversations via ConversationService",
+            },
+            {
+                "name": "agy_refresh_mcp",
+                "description": "Hot-restart a single MCP server in Antigravity",
+            },
         ],
         "skills_dir": str(_SKILLS_DIR),
         "config_dir": str(_AGENTS_DIR),
+        "ls_connected": bool(
+            os.getenv("ANTIGRAVITY_LS_ADDRESS") and os.getenv("ANTIGRAVITY_CSRF_TOKEN")
+        ),
     }
 
 

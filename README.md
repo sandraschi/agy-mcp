@@ -6,7 +6,7 @@ Wraps Antigravity's local `~/.agents/` directory (skills, `.skill-lock.json`, `c
 
 ## Status
 
-Single-file server (`src/agy_mcp/server.py`, ~380 lines) exposing 11 tools plus `agy_help`. No automated test suite — this wraps JSON files and directory scans rather than anything with complex state, but treat it as unverified until you've exercised the specific tools you plan to rely on.
+Single-file server (`src/agy_mcp/server.py`) exposing 13 tools plus `agy_help`, including live Antigravity Language Server RPC wrappers (`agy_conversations`, `agy_refresh_mcp`) and unit tests in `tests/test_server.py`.
 
 ## Tools
 
@@ -22,7 +22,11 @@ Single-file server (`src/agy_mcp/server.py`, ~380 lines) exposing 11 tools plus 
 | `agy_list_providers` | List configured LLM providers from config |
 | `agy_skill_lock_status` | Read `.skill-lock.json` (sources, versions) |
 | `agy_version` | Report the installed Antigravity CLI version |
-| `agy_help` | List all tools |
+| `agy_conversations` | List, get, create, update (title/tags/pin/star/archive/group), or delete local Antigravity conversations via `product.v1.ConversationService` |
+| `agy_refresh_mcp` | Hot-restart a single MCP server in Antigravity via `RefreshMcpServers` |
+| `agy_help` | List all tools and report Language Server connection status |
+
+> **Note:** `agy_conversations` and `agy_refresh_mcp` require `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` in the process environment, which Antigravity injects automatically when `agy-mcp` is launched as an Antigravity MCP server or plugin.
 
 ## Quick start
 
