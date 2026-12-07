@@ -1,3 +1,7 @@
 
 # added by wip-sweep v1 2026-11-01: generated dirs
 __pycache__/
+
+# editor and agent backup files
+*.bak-*
+*.bak_*
